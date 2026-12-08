@@ -23,10 +23,10 @@ def test_initialize_failure_propagates(MockProcessor: MagicMock) -> None:
 
 
 @patch("initialize.handler.Processor")
-def test_initialize_runs_on_async_trigger_without_request_type(
+def test_initialize_runs_on_direct_invoke_without_request_type(
     MockProcessor: MagicMock,
 ) -> None:
-    # The TriggerOnce custom resource invokes the Lambda with an empty payload.
+    # A manual invoke (console, CLI) carries no custom-resource RequestType.
     initialize_handler({}, MagicMock())
 
     MockProcessor.return_value.initialize_repo.assert_called_once()
