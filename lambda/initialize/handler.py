@@ -11,9 +11,13 @@ tracer = Tracer()
 @logger.inject_lambda_context()
 @tracer.capture_lambda_handler
 def handler(event: Any, context: LambdaContext) -> None:
-    try:
-        virtualizarr_processor = Processor()
-        virtualizarr_processor.initialize_repo()
-        logger.info("Icechunk initialized")
-    except Exception as e:
-        logger.error(f"Error in custom resource handler: {e}")
+    # As a CloudFormation custom resource this also receives the Delete sent
+    # on stack teardown, which must leave the store alone.
+    if event.get("RequestType") == "Delete":
+        logger.info("Custom resource Delete; leaving the Icechunk store in place")
+        return
+    # Exceptions must propagate: as a custom resource, a swallowed failure
+    # reports a successful deploy with no initialized store.
+    virtualizarr_processor = Processor()
+    virtualizarr_processor.initialize_repo()
+    logger.info("Icechunk initialized")

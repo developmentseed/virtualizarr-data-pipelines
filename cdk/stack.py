@@ -278,7 +278,10 @@ class VirtualizarrSqsStack(Stack):
                 image_asset=self.gc_image_asset,
                 memory_mb=2000,
                 retry_attempts=1,
-                environment=dict(self.processor_env),
+                environment={
+                    **self.processor_env,
+                    "GC_EXPIRY_DAYS": str(settings.GC_EXPIRY_DAYS),
+                },
             )
             self.icechunk_bucket.grant_read_write(self.gc_job.role)
             if self.earthdata_secret is not None:
