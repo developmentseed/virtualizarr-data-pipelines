@@ -44,8 +44,12 @@ class StackSettings(BaseSettings):
     # no secret resource or IAM grant is created.
     EARTHDATA_SECRET_ARN: str | None = None
 
-    # Freguency in days to run garbage collection.
+    # Frequency in days to run garbage collection (requires VPC_ID).
     GARBAGE_COLLECTION_FREQUENCY: int | None = None
+    # Snapshots older than this many days are expired by a GC run. This is
+    # also the rollback window: a store can only be reset to a snapshot
+    # younger than this.
+    GC_EXPIRY_DAYS: int = 5
 
     VPC_ID: str | None = None
     # AWS Batch cluster reference to SSM parameter describing the AMI _or_ the AMI ID
