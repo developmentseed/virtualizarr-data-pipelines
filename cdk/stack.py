@@ -208,47 +208,25 @@ class VirtualizarrSqsStack(Stack):
             if self.earthdata_secret is not None:
                 self.earthdata_secret.grant_read(self.initialize_icechunk_lambda)
 
-            if settings.ICECHUNK_BUCKET:
-                # Trigger it once on first deploy
-                self.trigger = cr.AwsCustomResource(
-                    self,
-                    "TriggerOnce",
-                    on_create=cr.AwsSdkCall(
-                        service="Lambda",
-                        action="invoke",
-                        parameters={
-                            "FunctionName": (
-                                self.initialize_icechunk_lambda.function_name
-                            ),
-                            "InvocationType": "Event",
-                        },
-                        physical_resource_id=cr.PhysicalResourceId.of(
-                            "trigger-once-id"
-                        ),
-                    ),
-                    policy=cr.AwsCustomResourcePolicy.from_sdk_calls(
-                        resources=[self.initialize_icechunk_lambda.function_arn]
-                    ),
-                )
+            # A provider-backed custom resource, whether the bucket is created
+            # here or adopted: CloudFormation waits for the handler, so a
+            # failed init fails the deploy. The handler ignores Delete.
+            self.custom_resource_provider = cr.Provider(
+                self,
+                "S3BucketCustomResourceProvider",
+                on_event_handler=self.initialize_icechunk_lambda,
+            )
 
-                self.trigger.node.add_dependency(self.initialize_icechunk_lambda)
-            else:
-                self.custom_resource_provider = cr.Provider(
-                    self,
-                    "S3BucketCustomResourceProvider",
-                    on_event_handler=self.initialize_icechunk_lambda,
-                )
+            self.bucket_custom_resource = CustomResource(
+                self,
+                "S3BucketCustomResource",
+                service_token=self.custom_resource_provider.service_token,
+                properties={
+                    "BucketName": self.icechunk_bucket.bucket_name,
+                },
+            )
 
-                self.bucket_custom_resource = CustomResource(
-                    self,
-                    "S3BucketCustomResource",
-                    service_token=self.custom_resource_provider.service_token,
-                    properties={
-                        "BucketName": self.icechunk_bucket.bucket_name,
-                    },
-                )
-
-                self.bucket_custom_resource.node.add_dependency(self.icechunk_bucket)
+            self.bucket_custom_resource.node.add_dependency(self.icechunk_bucket)
 
         if settings.GARBAGE_COLLECTION_FREQUENCY:
             self.vpc = ec2.Vpc.from_lookup(self, "VPC", vpc_id=settings.VPC_ID)
