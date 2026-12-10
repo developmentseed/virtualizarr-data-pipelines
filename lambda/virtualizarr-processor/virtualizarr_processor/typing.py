@@ -74,7 +74,15 @@ class VirtualizarrProcessor(Protocol):
         Returns
         -------
         bool
-            True if file was successfully processed.
+            True if file was successfully processed. False if it failed
+            before anything was written, leaving the session untouched.
+
+        Raises
+        ------
+        Exception
+            If the write itself fails. The session may then hold part of the
+            file, so the caller must not commit it: the consumer discards the
+            session and rewrites the batch on a fresh one without this file.
         """
         ...
 
