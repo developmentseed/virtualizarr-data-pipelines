@@ -1,10 +1,11 @@
-"""Out-of-order arrivals: append where they land, sort before the commit.
+"""Out-of-order arrivals: insert at the axis end, sort before the commit.
 
-`write_plan` appends any coordinate the axis does not carry, including one
-that belongs before the axis end. `sort_append_dimension` moves the rows back
-into order inside the same session, so no committed snapshot is ever out of
-order. It moves virtual chunk references, never chunk bytes, and only rewrites
-the rows that actually move.
+`write_plan` plans a coordinate that belongs before the axis end as an
+insert, which is written at the end because Zarr only grows an axis there.
+`sort_append_dimension` moves the rows back into order inside the same
+session, so no committed snapshot is ever out of order. It moves virtual
+chunk references, never chunk bytes, and only rewrites the rows that
+actually move.
 """
 
 import pathlib
@@ -107,8 +108,8 @@ def test_a_jumbled_batch_commits_in_order_with_each_row_its_own_data(
 ) -> None:
     session = icechunk_repo.writable_session("main")
     assert write(session, virtual_row(tmp_path, "2024-01-03", 3)) == "create"
-    assert write(session, virtual_row(tmp_path, "2024-01-01", 1)) == "append"
-    assert write(session, virtual_row(tmp_path, "2024-01-02", 2)) == "append"
+    assert write(session, virtual_row(tmp_path, "2024-01-01", 1)) == "insert"
+    assert write(session, virtual_row(tmp_path, "2024-01-02", 2)) == "insert"
     # mid-session the axis is in arrival order: the sort must precede the commit
     assert axis(session) == ["2024-01-03", "2024-01-01", "2024-01-02"]
 
@@ -125,7 +126,7 @@ def test_a_file_older_than_the_whole_store_lands_at_row_zero(
     committed(icechunk_repo, [("2024-06-01", 5), ("2024-06-02", 6)], tmp_path)
     session = icechunk_repo.writable_session("main")
 
-    assert write(session, virtual_row(tmp_path, "2024-01-01", 1)) == "append"
+    assert write(session, virtual_row(tmp_path, "2024-01-01", 1)) == "insert"
     Processor().commit_processed_files(session)
 
     snapshot = icechunk_repo.readonly_session("main")

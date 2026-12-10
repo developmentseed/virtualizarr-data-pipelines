@@ -51,16 +51,17 @@ class VirtualizarrProcessor(Protocol):
         re-delivered notification is a file the store already carries. Appending
         either of those adds a second row with the same coordinate value,
         leaving the axis non-monotonic and the file stored twice; they have to
-        be written in place with `region="auto"` instead. A coordinate the axis
-        does not carry is an append, and only an absent array is a create.
+        be written in place with `region="auto"` instead. A coordinate past the
+        axis end is an append, and only an absent array is a create.
 
-        Arrival order is not guaranteed, so an appended coordinate can belong
-        before the axis end. The implementation must leave the axis ordered by
-        the time `commit_processed_files` commits: the reference implementation
-        appends and sorts at commit (`sort_append_dimension`), and refuses such
+        Arrival order is not guaranteed, so a coordinate the axis does not
+        carry can belong before the axis end (an insert). The implementation
+        must leave the axis ordered by the time `commit_processed_files`
+        commits: the reference implementation writes an insert at the axis end
+        and sorts at commit (`sort_append_dimension`), and refuses such
         a file up front when the store cannot be reordered (`reorderable`).
 
-        Choosing between the three is left to the implementation rather than
+        Choosing between the modes is left to the implementation rather than
         expressed as separate Protocol methods, because how a dataset is
         reshaped for a region write depends on the dataset. The reference
         implementation's `write_plan` and `store_append_dimension` in

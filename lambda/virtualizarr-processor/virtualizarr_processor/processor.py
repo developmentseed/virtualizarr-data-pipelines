@@ -39,7 +39,7 @@ class WritePlan(NamedTuple):
     `plan.dataset.vz.to_icechunk(store, **plan.kwargs)`.
     """
 
-    mode: str  # "create" | "region" | "append"
+    mode: str  # "create" | "region" | "append" | "insert"
     dataset: xr.Dataset
     kwargs: dict[str, Any]
 
@@ -69,40 +69,50 @@ def write_plan(
     existing: np.ndarray | None,
     dimension: str = APPEND_DIMENSION,
 ) -> WritePlan:
-    """Choose between creating, region-writing and appending one file.
+    """Choose between creating, region-writing, appending and inserting one file.
 
-    The deciding question is whether the store's axis already carries this
-    file's coordinate:
+    The deciding questions are whether the store's axis already carries this
+    file's coordinate, and if not, where the coordinate falls:
 
-    * **region** -- it does, so the row exists and must be written in place.
-      An append would add a second row with the same coordinate value, leaving
-      the axis non-monotonic and the file stored twice. This is the normal case
-      after a backfill: the store is declared at its full extent up front, so
-      every coordinate inside that extent already has a (possibly empty) row
-      waiting, and it is also how a re-delivered notification lands harmlessly.
-    * **append** -- it does not, so the axis grows by a row at its end. That
-      is the forward case for a coordinate past the axis end, and it is also
-      how an out-of-order arrival (one that belongs before the end, or in a
-      gap) is accepted: Zarr only grows an axis at its end, and
-      `sort_append_dimension` moves the row into place before the batch
-      commits. A store `reorderable` rejects cannot be sorted, so
-      `Processor.process_file` refuses such a file before writing it.
+    * **region** -- the axis carries it, so the row exists and must be written
+      in place. An append would add a second row with the same coordinate
+      value, leaving the axis non-monotonic and the file stored twice. This is
+      the normal case after a backfill: the store is declared at its full
+      extent up front, so every coordinate inside that extent already has a
+      (possibly empty) row waiting, and it is also how a re-delivered
+      notification lands harmlessly.
+    * **append** -- the coordinate is past every value on the axis, the normal
+      forward case: the axis grows by a row at its end and stays in order.
+    * **insert** -- the coordinate belongs before the axis end (before its
+      start, or in a gap): a late or out-of-order arrival. Zarr only grows an
+      axis at its end, so an insert is *written* exactly like an append, and
+      `sort_append_dimension` then moves the row into place before the batch
+      commits. That needs every array along the dimension to hold one row per
+      chunk, so `Processor.process_file` refuses an insert into a store
+      `reorderable` rejects, before writing it.
     * **create** -- there is no array at all yet, the first file of a
       forward-only deployment, where the write has to create the store.
+
+    "Past every value" is measured against the axis maximum, not its last
+    row: on an axis that is already out of order the two differ, and only the
+    maximum guarantees an append lands in order.
 
     An implementation whose dataset carries variables without the append
     dimension (a static grid coordinate, say) has to drop them from the region
     dataset: `region="auto"` resolves a slice per dimension and has none to
     resolve for those. `plan.dataset` is the hook for that -- return the
-    reduced dataset for the region mode and the full one for an append, where
-    having no append dimension means the already-written copies are left alone.
+    reduced dataset for the region mode and the full one for an append or
+    insert, where having no append dimension means the already-written copies
+    are left alone.
     """
     if existing is None:
         return WritePlan("create", dataset, {})
     coordinate = dataset[dimension].values[0]
     if bool((existing == coordinate).any()):
         return WritePlan("region", dataset, {"region": "auto"})
-    return WritePlan("append", dataset, {"append_dim": dimension})
+    if not existing.size or coordinate > existing.max():
+        return WritePlan("append", dataset, {"append_dim": dimension})
+    return WritePlan("insert", dataset, {"append_dim": dimension})
 
 
 def _arrays_along(store: Any, dimension: str) -> list[tuple[str, zarr.Array, int]]:
@@ -133,11 +143,11 @@ def reorderable(store: Any, dimension: str = APPEND_DIMENSION) -> bool:
 def sort_append_dimension(session: Session, dimension: str = APPEND_DIMENSION) -> int:
     """Put the `dimension` axis back in ascending order, in place.
 
-    `write_plan` appends a coordinate the axis does not carry wherever it
-    falls, including before the axis end, and this moves the rows into order
-    afterwards. Run it inside the same session as those writes, before the
-    commit (see `Processor.commit_processed_files`), so no snapshot ever
-    holds an out-of-order axis.
+    An insert (see `write_plan`) is written at the axis end because Zarr only
+    grows an axis there; this moves the rows into order afterwards. Run it
+    inside the same session as those writes, before the commit (see
+    `Processor.commit_processed_files`), so no snapshot ever holds an
+    out-of-order axis.
 
     Rows move as chunk references through `Session.reindex_array`: no chunk
     bytes are read, and only rows at or after the first out-of-place row are
@@ -301,26 +311,20 @@ class Processor:
         on the store's axis is written in place, one that is not extends the
         axis by a row. `write_plan` holds the reasoning.
 
-        An out-of-order file is appended and sorted into place at commit, unless
-        the store cannot be reordered: then it is refused here, before anything
-        is written, so it fails alone instead of failing the batch's commit.
+        An insert (a late or out-of-order file) is written at the axis end and
+        sorted into place at commit, unless the store cannot be reordered: then
+        it is refused here, before anything is written, so it fails alone
+        instead of failing the batch's commit.
         """
         try:
             vds = synthetic_vds(file_key)
-            existing = store_append_dimension(session.store)
-            plan = write_plan(vds, existing)
-            if (
-                plan.mode == "append"
-                and existing is not None
-                and existing.size
-                and vds[APPEND_DIMENSION].values[0] < existing.max()
-                and not reorderable(session.store)
-            ):
+            plan = write_plan(vds, store_append_dimension(session.store))
+            if plan.mode == "insert" and not reorderable(session.store):
                 raise ValueError(
                     f"{file_key}: {APPEND_DIMENSION} "
-                    f"{vds[APPEND_DIMENSION].values[0]} is before the axis end "
-                    f"{existing.max()} and this store packs several rows per "
-                    "chunk, so it cannot be sorted into place"
+                    f"{vds[APPEND_DIMENSION].values[0]} belongs before the axis "
+                    "end and this store packs several rows per chunk, so it "
+                    "cannot be sorted into place"
                 )
             logger.info("%s: %s write to main", file_key, plan.mode)
             plan.dataset.vz.to_icechunk(
