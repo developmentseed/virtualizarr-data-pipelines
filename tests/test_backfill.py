@@ -1,4 +1,5 @@
 import pathlib
+from collections.abc import Iterator
 
 import icechunk
 import numpy as np
@@ -67,6 +68,46 @@ def test_full_backfill_round_trip(backfill_repo: icechunk.Repository) -> None:
         "foo"
     ]
     assert (np.asarray(arr_main[:]) == expected).all()
+
+
+def count_merges(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Patch Session.merge to count merged forks; returns the live counter."""
+    merged = [0]
+    real_merge = icechunk.Session.merge
+
+    def counting_merge(self: icechunk.Session, *others: icechunk.ForkSession) -> None:
+        real_merge(self, *others)
+        merged[0] += len(others)
+
+    monkeypatch.setattr(icechunk.Session, "merge", counting_merge)
+    return merged
+
+
+def test_merge_and_commit_streams_forks_one_at_a_time(
+    backfill_repo: icechunk.Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each fork is merged before the next blob is read, so only the
+    accumulating session and one child are ever in memory: holding a whole
+    partition's blobs and sessions at once runs a reduce Lambda out of memory.
+    """
+    processor = Processor()
+    processor.initialize_backfill_store(backfill_repo)
+    shared = backfill.create_fork(backfill_repo)
+    children = [_worker(shared, [key]) for key in ("0", "1", "2", "3", "4", "5")]
+    merged = count_merges(monkeypatch)
+
+    def stream() -> Iterator[bytes]:
+        for index, blob in enumerate(children):
+            assert merged[0] == index, "a fork was read before the last one merged"
+            yield blob
+
+    backfill.merge_and_commit(backfill_repo, stream(), message="streamed")
+
+    assert merged[0] == len(children)
+    arr = zarr.open_group(backfill_repo.readonly_session("backfill").store, mode="r")[
+        "foo"
+    ]
+    assert (np.asarray(arr[:]) == np.arange(6)[:, None, None]).all()
 
 
 def test_open_backfill_repo_local_filesystem(

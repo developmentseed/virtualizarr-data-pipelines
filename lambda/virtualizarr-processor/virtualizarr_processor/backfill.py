@@ -8,6 +8,7 @@ branch-tip snapshot.
 """
 
 import pickle
+from collections.abc import Iterable
 from typing import cast
 
 from icechunk import Repository
@@ -26,18 +27,24 @@ def create_fork(repo: Repository, *, branch: str = "backfill") -> bytes:
 
 def merge_and_commit(
     repo: Repository,
-    child_fork_bytes: list[bytes],
+    child_fork_bytes: Iterable[bytes],
     *,
     branch: str = "backfill",
     message: str,
 ) -> str:
     """Open a fresh writable session, merge all child forks, and commit once.
 
+    Forks are merged one at a time as `child_fork_bytes` yields them, so a
+    caller passing a generator holds only the accumulating session and one
+    child in memory, not every blob and every unpickled session of the
+    partition. This is equivalent to merging them all at once: icechunk's
+    variadic `Session.merge` is the same one-by-one loop.
+
     Returns the new tip snapshot id.
     """
     session = repo.writable_session(branch)
-    forks = [pickle.loads(b) for b in child_fork_bytes]
-    session.merge(*forks)
+    for blob in child_fork_bytes:
+        session.merge(pickle.loads(blob))
     # cast: pre-commit mypy runs without icechunk, so commit() is Any there and
     # warn_return_any flags a bare return. Do not remove.
     return cast(str, session.commit(message))
