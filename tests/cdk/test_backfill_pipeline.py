@@ -1,3 +1,5 @@
+import json
+
 import aws_cdk as cdk
 import aws_cdk.aws_s3 as s3
 from aws_cdk.assertions import Match, Template
@@ -113,3 +115,28 @@ def test_state_machine_shape() -> None:
     assert '"forks_out_prefix.$":"$.forkResult.forks_out_prefix"' in asl
     # run_prefix derives from the execution name
     assert "Execution.Name" in asl
+
+
+def _states(asl: dict) -> dict:
+    """Every state in the definition, nested Map processors included."""
+    found = {}
+    for name, state in asl.get("States", {}).items():
+        found[name] = state
+        for key in ("ItemProcessor", "Iterator"):
+            if key in state:
+                found |= _states(state[key])
+    return found
+
+
+def test_worker_retries_transient_failures() -> None:
+    """Worker failures beyond Lambda service errors (an S3 or parse hiccup)
+    get two more attempts before they fail the partition. Safe only because a
+    retried batch overwrites its own fork."""
+    worker = _states(json.loads(_state_machine_asl()))["WorkerTask"]
+
+    assert {
+        "ErrorEquals": ["States.ALL"],
+        "IntervalSeconds": 30,
+        "MaxAttempts": 2,
+        "BackoffRate": 2,
+    } in worker["Retry"]
