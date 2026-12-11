@@ -140,3 +140,11 @@ def test_worker_retries_transient_failures() -> None:
         "MaxAttempts": 2,
         "BackoffRate": 2,
     } in worker["Retry"]
+
+
+def test_init_receives_the_execution_input() -> None:
+    """So an execution started with {"force": true} reaches Init; one started
+    without it does not fail on a missing path."""
+    init = _states(json.loads(_state_machine_asl()))["InitTask"]
+
+    assert "Parameters" not in init and "InputPath" not in init

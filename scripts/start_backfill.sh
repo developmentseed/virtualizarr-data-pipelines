@@ -7,7 +7,11 @@
 # inventory URI.
 #
 # Usage:
-#   scripts/start_backfill.sh <execution-name> <inventory-uri>
+#   scripts/start_backfill.sh [--force] <execution-name> <inventory-uri>
+#
+# --force discards an existing `backfill` branch (left by a failed run) and
+# starts again from main. Without it, Init refuses to start over that branch;
+# redriving the failed execution is usually the better fix.
 #
 # Example:
 #   scripts/start_backfill.sh gpm-backfill-test-2yr \
@@ -22,11 +26,16 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <execution-name> <inventory-uri>" >&2
+  echo "Usage: $0 [--force] <execution-name> <inventory-uri>" >&2
   echo "  e.g. $0 gpm-backfill-test-2yr s3://bucket/inventory/gpm_2yr.json" >&2
   exit 2
 }
 
+FORCE=false
+if [ "${1:-}" = "--force" ]; then
+  FORCE=true
+  shift
+fi
 [ $# -eq 2 ] || usage
 EXECUTION_NAME="$1"
 INVENTORY_URI="$2"
@@ -70,4 +79,4 @@ aws stepfunctions start-execution \
   "${REGION_ARGS[@]}" \
   --state-machine-arn "$STATE_MACHINE_ARN" \
   --name "$EXECUTION_NAME" \
-  --input "{\"inventory_uri\": \"$INVENTORY_URI\"}"
+  --input "{\"inventory_uri\": \"$INVENTORY_URI\", \"force\": $FORCE}"

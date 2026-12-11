@@ -123,6 +123,15 @@ for the files to be processed.  Upload it to the backfill artifacts bucket
 client in the stack's own region, so an inventory in a bucket in another region
 cannot be read.
 
+A successful run deletes the `backfill` branch after promoting it, so an
+existing branch means a run is still going or one failed. A new run refuses to
+start over it rather than mixing its writes with the old run's. Redrive the
+failed execution to finish it, or pass `--force` to discard the branch and
+start again from `main`:
+```bash
+./scripts/start_backfill.sh --force <execution-name> <inventory-uri>
+```
+
 
 ### Forward Processing :arrow_forward:
 Forward processing handles **new production files as they become available**.
