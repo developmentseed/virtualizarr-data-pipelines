@@ -7,6 +7,12 @@ kind of failure is reported:
 * **one file fails** -- the rest of the batch still commits, so those files are
   genuinely stored and only the failed message needs to come back. It is
   returned as a batch item failure, and SQS redelivers just that one.
+
+  A file can fail before touching the session (`process_file` returns False)
+  or partway through its write (`process_file` raises). In the second case
+  the session may hold part of that file, so it is discarded: the batch is
+  rewritten on a fresh session without the failed file, and only a session
+  that every surviving write went into cleanly is ever committed.
 * **the commit fails** -- nothing is durable, including the files that wrote
   without complaint. The handler raises, Lambda records the invocation as
   failed, and SQS redelivers every message in the batch.
@@ -22,7 +28,7 @@ another invocation has since written comes back as a region write, not an append
 """
 
 import json
-from typing import Any, Dict
+from typing import Any
 
 from aws_lambda_powertools import Logger, Tracer
 from aws_lambda_powertools.logging import utils
@@ -32,7 +38,7 @@ from aws_lambda_powertools.utilities.batch.types import (
 )
 from aws_lambda_powertools.utilities.data_classes import SQSEvent
 from aws_lambda_powertools.utilities.typing import LambdaContext
-from icechunk import Session
+from icechunk import Repository, Session
 from virtualizarr_processor.processor import Processor
 
 logger = Logger()
@@ -45,28 +51,63 @@ tracer = Tracer()
 utils.copy_config_to_registered_loggers(source_logger=logger)
 
 
-@tracer.capture_method
-def process_notification(
-    message: Dict[str, Any],
-    session: Session,
-    processor: Processor,
-) -> None:
-    """Write the file named by one S3 notification into the shared session."""
-    bucket = message.get("Records", [{}])[0].get("s3", {}).get("bucket", {}).get("name")
-    key = message.get("Records", [{}])[0].get("s3", {}).get("object", {}).get("key")
+def notification_key(body: str) -> str | None:
+    """The object key an S3 notification names, or None if it names none.
+
+    Unwraps the SNS envelope when the queue is subscribed to a topic. A body
+    that is not JSON raises, and is reported as that record's failure.
+    """
+    message = json.loads(body)
+    if "Message" in message:
+        message = json.loads(message["Message"])
+    s3 = message.get("Records", [{}])[0].get("s3", {})
+    bucket = s3.get("bucket", {}).get("name")
+    key = s3.get("object", {}).get("key")
     if not (key and bucket):
         logger.warning("Notification carried no S3 object; nothing to write")
-        return
+        return None
+    logger.info("Process file", extra={"bucket": bucket, "key": key})
+    return str(key)
 
-    s3_uri = f"s3://{bucket}/{key}"
-    logger.info("Process file", extra={"bucket": bucket, "key": key, "s3_uri": s3_uri})
 
-    # `process_file` reports failure by returning False rather than raising, so
-    # that has to be turned back into an exception here -- otherwise the batch
-    # carries on and commits as though the file had been written.
-    if not processor.process_file(file_key=key, session=session):
-        raise RuntimeError(f"process_file failed for {s3_uri}; see the traceback above")
-    logger.info("Wrote file into the pending commit", extra={"s3_uri": s3_uri})
+@tracer.capture_method
+def write_batch(
+    processor: Processor, repo: Repository, files: list[tuple[str, str]]
+) -> tuple[Session, set[str]]:
+    """Write `(message_id, file_key)` pairs into one session; return the session
+    and the message ids that failed.
+
+    `process_file` returning False means the file failed without touching the
+    session. Raising means the session may already hold part of the file's
+    write, so the session cannot be committed: it is discarded and the batch
+    is rewritten from the start on a fresh one, skipping every file that has
+    failed so far. Each restart excludes one more file, so this ends; only a
+    batch with a mid-write failure pays for the rewrite.
+    """
+    failed: set[str] = set()
+    while True:
+        session = processor.initialize_session(repo=repo)
+        for message_id, file_key in files:
+            if message_id in failed:
+                continue
+            try:
+                written = processor.process_file(file_key=file_key, session=session)
+            except Exception:
+                logger.exception(
+                    "File failed partway through its write; rewriting the batch "
+                    "on a fresh session without it",
+                    extra={"message_id": message_id, "file_key": file_key},
+                )
+                failed.add(message_id)
+                break
+            if not written:
+                logger.error(
+                    "File failed; its message will be returned to the queue",
+                    extra={"message_id": message_id, "file_key": file_key},
+                )
+                failed.add(message_id)
+        else:
+            return session, failed
 
 
 @logger.inject_lambda_context()
@@ -81,29 +122,35 @@ def handler(event: Any, context: LambdaContext) -> PartialItemFailureResponse:
     try:
         sqs_event = SQSEvent(event)
         processor = Processor()
-        session = processor.initialize_session(repo=processor.initialize_repo())
+        repo = processor.initialize_repo()
         records = list(sqs_event.records)
     except Exception:
         logger.exception("Could not open the store; the batch returns to the queue")
         raise
 
-    failures: list[PartialItemFailures] = []
-
+    failed: set[str] = set()
+    files: list[tuple[str, str]] = []
     for record in records:
         try:
-            message = json.loads(record.body)
-            # Unwrap the SNS envelope when the queue is subscribed to a topic.
-            if "Message" in message:
-                message = json.loads(message["Message"])
-            process_notification(message=message, session=session, processor=processor)
+            file_key = notification_key(record.body)
         except Exception:
-            # Held, not raised: the rest of the batch can still be committed,
-            # and this message is reported for redelivery once it has been.
             logger.exception(
-                "File failed; its message will be returned to the queue",
+                "Unreadable message; it will be returned to the queue",
                 extra={"message_id": record.message_id},
             )
-            failures.append({"itemIdentifier": record.message_id})
+            failed.add(record.message_id)
+            continue
+        if file_key is not None:
+            files.append((record.message_id, file_key))
+
+    session, write_failures = write_batch(processor, repo, files)
+    failed |= write_failures
+    # In record order, so the report reads the way the batch arrived.
+    failures: list[PartialItemFailures] = [
+        {"itemIdentifier": record.message_id}
+        for record in records
+        if record.message_id in failed
+    ]
 
     if not session.has_uncommitted_changes:
         # Nothing reached the store. There is no commit to make, and Icechunk

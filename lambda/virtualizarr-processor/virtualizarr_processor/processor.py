@@ -277,6 +277,12 @@ def synthetic_vds(date: str) -> xr.Dataset:
 
 
 class Processor:
+    def __init__(self) -> None:
+        # Parsed datasets for the current batch, by file key. A batch rewritten
+        # after a mid-write failure (see the consumer handler) writes the same
+        # files again into a fresh session; this lets it skip re-parsing them.
+        self._parsed: dict[str, xr.Dataset] = {}
+
     def initialize_repo(self) -> Repository:
         chunk_store = icechunk.local_filesystem_store(CHUNK_DIR)
         storage = icechunk.in_memory_storage()
@@ -315,9 +321,16 @@ class Processor:
         sorted into place at commit, unless the store cannot be reordered: then
         it is refused here, before anything is written, so it fails alone
         instead of failing the batch's commit.
+
+        Returns False for a failure before the write starts (parsing, planning,
+        the insert check), which leaves the session untouched. A failure during
+        the write raises instead: the session may already hold part of the
+        file, and the caller has to discard it rather than commit it.
         """
         try:
-            vds = synthetic_vds(file_key)
+            vds = self._parsed.get(file_key)
+            if vds is None:
+                vds = self._parsed[file_key] = synthetic_vds(file_key)
             plan = write_plan(vds, store_append_dimension(session.store))
             if plan.mode == "insert" and not reorderable(session.store):
                 raise ValueError(
@@ -326,14 +339,16 @@ class Processor:
                     "end and this store packs several rows per chunk, so it "
                     "cannot be sorted into place"
                 )
-            logger.info("%s: %s write to main", file_key, plan.mode)
-            plan.dataset.vz.to_icechunk(
-                session.store, validate_containers=False, **plan.kwargs
-            )
-            return True
         except Exception:
             logger.exception("process_file failed for %s", file_key)
             return False
+        logger.info("%s: %s write to main", file_key, plan.mode)
+        # Outside the try: once the write starts, a failure may leave part of
+        # it in the session, so it must propagate rather than read as False.
+        plan.dataset.vz.to_icechunk(
+            session.store, validate_containers=False, **plan.kwargs
+        )
+        return True
 
     def commit_processed_files(self, session: Session) -> str:
         """Sort the append axis, then commit the batch as one snapshot.
@@ -346,6 +361,7 @@ class Processor:
         if moved:
             logger.info("Sorted %d %s row(s) into place", moved, APPEND_DIMENSION)
         snapshot = session.commit(message=f"Update {session.snapshot_id}")
+        self._parsed.clear()
         return str(snapshot)
 
     def initialize_backfill_store(self, repo: Repository) -> str:
