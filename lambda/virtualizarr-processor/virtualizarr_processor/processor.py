@@ -39,7 +39,7 @@ class WritePlan(NamedTuple):
     `plan.dataset.vz.to_icechunk(store, **plan.kwargs)`.
     """
 
-    mode: str  # "create" | "region" | "append"
+    mode: str  # "create" | "region" | "append" | "insert"
     dataset: xr.Dataset
     kwargs: dict[str, Any]
 
@@ -69,35 +69,154 @@ def write_plan(
     existing: np.ndarray | None,
     dimension: str = APPEND_DIMENSION,
 ) -> WritePlan:
-    """Choose between creating, region-writing and appending one file.
+    """Choose between creating, region-writing, appending and inserting one file.
 
-    The deciding question is whether the store's axis already carries this
-    file's coordinate:
+    The deciding questions are whether the store's axis already carries this
+    file's coordinate, and if not, where the coordinate falls:
 
-    * **region** -- it does, so the row exists and must be written in place.
-      An append would add a second row with the same coordinate value, leaving
-      the axis non-monotonic and the file stored twice. This is the normal case
-      after a backfill: the store is declared at its full extent up front, so
-      every coordinate inside that extent already has a (possibly empty) row
-      waiting, and it is also how a re-delivered notification lands harmlessly.
-    * **append** -- it does not, which is the forward case: a coordinate past
-      the declared axis extends it by one row.
+    * **region** -- the axis carries it, so the row exists and must be written
+      in place. An append would add a second row with the same coordinate
+      value, leaving the axis non-monotonic and the file stored twice. This is
+      the normal case after a backfill: the store is declared at its full
+      extent up front, so every coordinate inside that extent already has a
+      (possibly empty) row waiting, and it is also how a re-delivered
+      notification lands harmlessly.
+    * **append** -- the coordinate is past every value on the axis, the normal
+      forward case: the axis grows by a row at its end and stays in order.
+    * **insert** -- the coordinate belongs before the axis end (before its
+      start, or in a gap): a late or out-of-order arrival. Zarr only grows an
+      axis at its end, so an insert is *written* exactly like an append, and
+      `sort_append_dimension` then moves the row into place before the batch
+      commits. That needs every array along the dimension to hold one row per
+      chunk, so `Processor.process_file` refuses an insert into a store
+      `reorderable` rejects, before writing it.
     * **create** -- there is no array at all yet, the first file of a
       forward-only deployment, where the write has to create the store.
+
+    "Past every value" is measured against the axis maximum, not its last
+    row: on an axis that is already out of order the two differ, and only the
+    maximum guarantees an append lands in order.
 
     An implementation whose dataset carries variables without the append
     dimension (a static grid coordinate, say) has to drop them from the region
     dataset: `region="auto"` resolves a slice per dimension and has none to
     resolve for those. `plan.dataset` is the hook for that -- return the
-    reduced dataset for the region mode and the full one for an append, where
-    having no append dimension means the already-written copies are left alone.
+    reduced dataset for the region mode and the full one for an append or
+    insert, where having no append dimension means the already-written copies
+    are left alone.
     """
     if existing is None:
         return WritePlan("create", dataset, {})
     coordinate = dataset[dimension].values[0]
     if bool((existing == coordinate).any()):
         return WritePlan("region", dataset, {"region": "auto"})
-    return WritePlan("append", dataset, {"append_dim": dimension})
+    if not existing.size or coordinate > existing.max():
+        return WritePlan("append", dataset, {"append_dim": dimension})
+    return WritePlan("insert", dataset, {"append_dim": dimension})
+
+
+def _arrays_along(store: Any, dimension: str) -> list[tuple[str, zarr.Array, int]]:
+    """Every array other than the coordinate itself that carries `dimension`,
+    with the axis position it occupies."""
+    root = zarr.open_group(store, mode="r", zarr_format=3)
+    found = []
+    for path, node in root.members(max_depth=None):
+        if not isinstance(node, zarr.Array) or path == dimension:
+            continue
+        names = node.metadata.dimension_names or ()  # type: ignore[union-attr]
+        if dimension in names:
+            found.append((path, node, names.index(dimension)))
+    return found
+
+
+def reorderable(store: Any, dimension: str = APPEND_DIMENSION) -> bool:
+    """Whether `sort_append_dimension` can reorder this store's rows: every
+    array along `dimension` must hold one row per chunk, because a chunk is
+    the unit a reference move relocates."""
+    try:
+        arrays = _arrays_along(store, dimension)
+    except Exception:
+        return True  # nothing written yet; there are no rows to move
+    return all(array.chunks[axis] == 1 for _, array, axis in arrays)
+
+
+def sort_append_dimension(session: Session, dimension: str = APPEND_DIMENSION) -> int:
+    """Put the `dimension` axis back in ascending order, in place.
+
+    An insert (see `write_plan`) is written at the axis end because Zarr only
+    grows an axis there; this moves the rows into order afterwards. Run it
+    inside the same session as those writes, before the commit (see
+    `Processor.commit_processed_files`), so no snapshot ever holds an
+    out-of-order axis.
+
+    Rows move as chunk references through `Session.reindex_array`: no chunk
+    bytes are read, and only rows at or after the first out-of-place row are
+    rewritten, so a late file a few rows from the end rewrites a few rows.
+    `reindex_array` still visits every stored chunk of each array, so a sort
+    costs time proportional to the store's chunk count (roughly 5-10 us per
+    chunk reference); it only runs when a batch is actually out of order.
+
+    Returns the number of rows that moved: 0 when the axis is already in
+    order, the common case, which returns before touching the session.
+
+    Raises ValueError, before moving anything, when the axis holds a duplicate
+    coordinate (no order is strictly increasing, and picking a copy to drop
+    would lose data) or when an array packs several rows into one chunk
+    (`reorderable` is False). `Processor.process_file` checks the latter per
+    file, so this is a backstop.
+    """
+    try:
+        coordinate = zarr.open_array(session.store, path=dimension, zarr_format=3)
+    except Exception:
+        return 0  # nothing written yet; there is no axis to sort
+    # Raw encoded values: a single array shares one encoding, so their order is
+    # the decoded order, and writing them back avoids re-encoding through xarray.
+    values = np.asarray(coordinate[:])
+    order = np.argsort(values, kind="stable")
+    rows = np.arange(len(order))
+    if np.array_equal(order, rows):
+        return 0
+    if np.unique(values).size != values.size:
+        raise ValueError(
+            f"{dimension!r} holds duplicate coordinates; no order makes it "
+            "strictly increasing"
+        )
+    # Check every array before moving any: a half-permuted store is far worse
+    # than a refused commit.
+    arrays = _arrays_along(session.store, dimension)
+    for path, array, axis in arrays:
+        if array.chunks[axis] != 1:
+            raise ValueError(
+                f"{path!r} has {array.chunks[axis]} {dimension!r} rows per chunk, "
+                "so its rows cannot be moved independently"
+            )
+
+    shift = int(np.argmax(order != rows))  # first row that changes
+    old_to_new = np.empty_like(order)
+    old_to_new[order] = rows
+
+    for path, _, axis in arrays:
+
+        def forward(position: Any, *, axis: int = axis) -> list[int] | None:
+            row = position[axis]
+            if old_to_new[row] == row:
+                return None  # unmoved: leave the reference where it is
+            target = list(position)
+            target[axis] = int(old_to_new[row])
+            return target
+
+        def backward(position: Any, *, axis: int = axis) -> list[int] | None:
+            # Where the chunk now at `position` comes from. Never None for a
+            # row that keeps its chunk: None here clears the position.
+            source = list(position)
+            if source[axis] >= shift:
+                source[axis] = int(order[source[axis]])
+            return source
+
+        session.reindex_array(f"/{path}", forward, backward)
+
+    coordinate[shift:] = values[order[shift:]]
+    return int((order != rows).sum())
 
 
 def synthetic_vds(date: str) -> xr.Dataset:
@@ -191,10 +310,22 @@ class Processor:
         Which of the three depends on the file: one whose coordinate is already
         on the store's axis is written in place, one that is not extends the
         axis by a row. `write_plan` holds the reasoning.
+
+        An insert (a late or out-of-order file) is written at the axis end and
+        sorted into place at commit, unless the store cannot be reordered: then
+        it is refused here, before anything is written, so it fails alone
+        instead of failing the batch's commit.
         """
         try:
             vds = synthetic_vds(file_key)
             plan = write_plan(vds, store_append_dimension(session.store))
+            if plan.mode == "insert" and not reorderable(session.store):
+                raise ValueError(
+                    f"{file_key}: {APPEND_DIMENSION} "
+                    f"{vds[APPEND_DIMENSION].values[0]} belongs before the axis "
+                    "end and this store packs several rows per chunk, so it "
+                    "cannot be sorted into place"
+                )
             logger.info("%s: %s write to main", file_key, plan.mode)
             plan.dataset.vz.to_icechunk(
                 session.store, validate_containers=False, **plan.kwargs
@@ -205,6 +336,15 @@ class Processor:
             return False
 
     def commit_processed_files(self, session: Session) -> str:
+        """Sort the append axis, then commit the batch as one snapshot.
+
+        The sort belongs here, on every commit: an out-of-order axis that
+        reached a snapshot would be visible to readers, with no later chance
+        to hide it.
+        """
+        moved = sort_append_dimension(session)
+        if moved:
+            logger.info("Sorted %d %s row(s) into place", moved, APPEND_DIMENSION)
         snapshot = session.commit(message=f"Update {session.snapshot_id}")
         return str(snapshot)
 

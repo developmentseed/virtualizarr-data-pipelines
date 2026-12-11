@@ -117,3 +117,31 @@ def test_write_plan_is_not_specific_to_a_time_axis() -> None:
 
     assert write_plan(dataset, existing, dimension="step").mode == "region"
     assert write_plan(dataset, existing[:2], dimension="step").mode == "append"
+
+
+def test_write_plan_inserts_a_coordinate_before_the_axis_start() -> None:
+    """Zarr only grows an axis at its end, so an insert is written like an
+    append; the distinct mode says the row must then be sorted into place."""
+    existing = np.array(["2024-01-02", "2024-01-03"], dtype="datetime64[ns]")
+
+    plan = write_plan(plain_dataset("2024-01-01"), existing)
+
+    assert plan.mode == "insert"
+    assert plan.kwargs == {"append_dim": APPEND_DIMENSION}
+
+
+def test_write_plan_inserts_a_coordinate_into_a_gap() -> None:
+    existing = np.array(["2024-01-01", "2024-01-03"], dtype="datetime64[ns]")
+
+    assert write_plan(plain_dataset("2024-01-02"), existing).mode == "insert"
+
+
+def test_write_plan_appends_only_past_the_largest_coordinate() -> None:
+    """On an axis already out of order the last row is not the largest, so
+    "past the end" means past the maximum: anything below it is an insert."""
+    existing = np.array(
+        ["2024-01-01", "2024-01-05", "2024-01-03"], dtype="datetime64[ns]"
+    )
+
+    assert write_plan(plain_dataset("2024-01-06"), existing).mode == "append"
+    assert write_plan(plain_dataset("2024-01-04"), existing).mode == "insert"
