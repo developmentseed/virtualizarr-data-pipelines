@@ -16,6 +16,11 @@ class VirtualizarrProcessor(Protocol):
 
         This store should have a dimension that can be used with an append function.
 
+        Open it with chunk manifests split along that dimension: Icechunk's
+        default is one manifest per array, which every commit rewrites in full,
+        so commits grow with the store until the consumer runs out of memory.
+        The reference implementation's `repository_config` shows how.
+
         Parameters
         ----------
 
@@ -130,7 +135,9 @@ class VirtualizarrProcessor(Protocol):
         local filesystem in tests). Must use durable, shared storage — a pickled
         ForkSession cannot resolve its base snapshot from in-memory storage.
         Uses open_or_create semantics so the `main` branch exists for
-        initialize_backfill_store to branch off.
+        initialize_backfill_store to branch off. Use the same manifest
+        splitting as `initialize_repo`, so the backfilled store is split when
+        forward processing takes it over.
 
         Returns
         -------
