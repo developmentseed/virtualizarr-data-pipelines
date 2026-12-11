@@ -1,7 +1,8 @@
 """Handler: write one file-batch's virtual refs into a child fork on S3."""
 
+import hashlib
+import json
 import pickle
-import uuid
 from typing import Any
 
 from aws_lambda_powertools import Logger, Tracer
@@ -25,7 +26,11 @@ def handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:
             logger.error("Failed to process file", extra={"file_key": file_key})
             raise RuntimeError(f"process_backfill_file failed for {file_key}")
 
-    child_fork_uri = f"{event['forks_out_prefix']}{uuid.uuid4().hex}.pkl"
+    # Named by the batch's contents, not at random: any re-run of this batch
+    # (a Step Functions retry, or a re-invoke after a lost response) overwrites
+    # its own fork instead of leaving a stale copy for reduce to merge as well.
+    batch_key = hashlib.sha256(json.dumps(event["file_keys"]).encode()).hexdigest()
+    child_fork_uri = f"{event['forks_out_prefix']}{batch_key}.pkl"
     fork_store.save_fork(child_fork_uri, pickle.dumps(child))
     logger.info("Wrote child fork", extra={"child_fork_uri": child_fork_uri})
     return {"child_fork_uri": child_fork_uri}

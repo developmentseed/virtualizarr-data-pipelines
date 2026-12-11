@@ -159,6 +159,16 @@ class BackfillPipeline(Construct):
             ),
             payload_response_only=True,
         )
+        # Retry failures beyond Lambda's own service errors (an S3 or parse
+        # hiccup) before they fail the whole partition. A deterministic failure
+        # fails again and still stops the run, at the cost of ~90 s. Safe
+        # because a retried batch overwrites its own fork (see worker.py).
+        worker.add_retry(
+            errors=[sfn.Errors.ALL],
+            interval=Duration.seconds(30),
+            backoff_rate=2,
+            max_attempts=2,
+        )
 
         inner_map = sfn.DistributedMap(
             self,
