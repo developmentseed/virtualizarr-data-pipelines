@@ -8,6 +8,12 @@ from aws_cdk import (
     Tags,
 )
 from aws_cdk import (
+    aws_cloudwatch as cloudwatch,
+)
+from aws_cdk import (
+    aws_cloudwatch_actions as cloudwatch_actions,
+)
+from aws_cdk import (
     aws_ec2 as ec2,
 )
 from aws_cdk import (
@@ -78,6 +84,45 @@ class VirtualizarrSqsStack(Stack):
                 queue=self.dlq,
             ),
         )
+        # A message reaches the DLQ only after max_receive_count failed
+        # receives, and SQS never retries it from there: it expires after the
+        # retention period and its file stays missing from the store. Nothing
+        # fails loudly when that happens, so alarm on it.
+        self.alarm_topic = sns.Topic(self, "AlarmTopic")
+        if settings.ALARM_EMAIL:
+            self.alarm_topic.add_subscription(
+                subscriptions.EmailSubscription(settings.ALARM_EMAIL)
+            )
+        CfnOutput(
+            self,
+            "AlarmTopicArn",
+            value=self.alarm_topic.topic_arn,
+            description="SNS topic the stack's alarms notify; subscribe to it.",
+        )
+        dlq_alarm = cloudwatch.Alarm(
+            self,
+            "DlqMessagesAlarm",
+            # Explicit name: alarm emails lead with it, and the generated one
+            # is unreadable.
+            alarm_name=f"{settings.STACK_NAME}-DlqMessagesAlarm",
+            metric=self.dlq.metric_approximate_number_of_messages_visible(
+                period=Duration.minutes(5), statistic="Maximum"
+            ),
+            threshold=0,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            evaluation_periods=1,
+            # An idle DLQ publishes no datapoints; that is the healthy state.
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+            alarm_description=(
+                "Messages reached the dead-letter queue after exhausting their "
+                "receives, so their files are missing from the store. SQS never "
+                "retries out of the DLQ and the messages expire 14 days after "
+                "they were first sent. Check the consumer Lambda's logs for the "
+                "cause, fix it, then redrive the DLQ to the source queue."
+            ),
+        )
+        dlq_alarm.add_alarm_action(cloudwatch_actions.SnsAction(self.alarm_topic))
+
         if settings.ICECHUNK_BUCKET:
             self.icechunk_bucket = s3.Bucket.from_bucket_name(
                 self,
