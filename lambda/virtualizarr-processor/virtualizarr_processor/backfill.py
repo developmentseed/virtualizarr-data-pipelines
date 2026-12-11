@@ -11,7 +11,7 @@ import pickle
 from collections.abc import Iterable
 from typing import cast
 
-from icechunk import Repository
+from icechunk import IcechunkError, Repository
 
 
 def create_fork(repo: Repository, *, branch: str = "backfill") -> bytes:
@@ -50,8 +50,41 @@ def merge_and_commit(
     return cast(str, session.commit(message))
 
 
+class PromoteConflict(RuntimeError):
+    """`target` has commits the backfill does not, so promoting would drop them."""
+
+
 def promote(
     repo: Repository, *, source: str = "backfill", target: str = "main"
 ) -> None:
-    """Fast-forward `target` to the current tip of `source`."""
-    repo.reset_branch(target, repo.lookup_branch(source))
+    """Fast-forward `target` to the current tip of `source`.
+
+    Only a fast-forward: `target`'s tip must be in `source`'s history, which
+    holds while nothing has committed to `target` since the backfill branched
+    from it. Otherwise (a forward consumer enabled during the backfill, say)
+    resetting would silently drop those commits from `target`, so this raises
+    `PromoteConflict` and leaves both branches alone.
+
+    The reset is conditional on `target` still being at the tip that was
+    checked, so a commit landing between the check and the reset is refused
+    too. Promoting again once `target` is at `source`'s tip changes nothing.
+    """
+    target_tip = repo.lookup_branch(target)
+    source_tip = repo.lookup_branch(source)
+    if not any(s.id == target_tip for s in repo.ancestry(snapshot_id=source_tip)):
+        raise PromoteConflict(
+            f"{target} tip {target_tip} is not in the history of {source} "
+            f"({source_tip}): {target} has commits made after the backfill "
+            f"branched, and promoting would drop them. Bring those writes into "
+            f"{source} (or re-run the backfill from the current {target}), "
+            "then promote again."
+        )
+    try:
+        repo.reset_branch(target, source_tip, from_snapshot_id=target_tip)
+    except IcechunkError as error:
+        if repo.lookup_branch(target) == target_tip:
+            raise  # not a conflict: target never moved, so report the real error
+        raise PromoteConflict(
+            f"{target} moved from {target_tip} while promoting; nothing was "
+            "changed. Check what committed to it, then promote again."
+        ) from error

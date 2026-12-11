@@ -123,3 +123,61 @@ def test_open_backfill_repo_local_filesystem(
     assert "main" in repo.list_branches()
     # main must have a resolvable tip so initialize_backfill_store can branch off it
     assert repo.lookup_branch("main")
+
+
+# --- promote only fast-forwards: it never drops commits made to main ---------
+
+
+def commit_to_main(repo: icechunk.Repository, name: str) -> str:
+    session = repo.writable_session("main")
+    zarr.open_group(session.store, mode="a").create_group(name)
+    return str(session.commit(f"forward write {name}"))
+
+
+def test_promote_refuses_when_main_moved_after_the_backfill_branched(
+    backfill_repo: icechunk.Repository,
+) -> None:
+    """Resetting here would drop the forward commit from main's history."""
+    Processor().initialize_backfill_store(backfill_repo)
+    forward = commit_to_main(backfill_repo, "late")
+
+    with pytest.raises(backfill.PromoteConflict, match="not in the history"):
+        backfill.promote(backfill_repo)
+
+    assert backfill_repo.lookup_branch("main") == forward
+
+
+def test_promote_refuses_when_main_moves_while_it_promotes(
+    backfill_repo: icechunk.Repository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit landing between the history check and the reset is caught by
+    the reset itself, which only applies if main is still where it was."""
+    Processor().initialize_backfill_store(backfill_repo)
+    real_ancestry = icechunk.Repository.ancestry
+    raced: list[str] = []
+
+    def ancestry_then_race(
+        self: icechunk.Repository, **kwargs: str
+    ) -> Iterator[icechunk.SnapshotInfo]:
+        history = list(real_ancestry(self, **kwargs))
+        if not raced:
+            raced.append(commit_to_main(self, "racer"))
+        return iter(history)
+
+    monkeypatch.setattr(icechunk.Repository, "ancestry", ancestry_then_race)
+
+    with pytest.raises(backfill.PromoteConflict, match="moved"):
+        backfill.promote(backfill_repo)
+
+    assert backfill_repo.lookup_branch("main") == raced[0]
+
+
+def test_promoting_twice_is_harmless(backfill_repo: icechunk.Repository) -> None:
+    """A retried promote step finds main already at the backfill tip."""
+    Processor().initialize_backfill_store(backfill_repo)
+    backfill.promote(backfill_repo)
+    backfill.promote(backfill_repo)
+
+    assert backfill_repo.lookup_branch("main") == backfill_repo.lookup_branch(
+        "backfill"
+    )
