@@ -32,6 +32,50 @@ BACKFILL_DTYPE = np.dtype("int32")
 # this name, so an implementation with a differently named axis only changes it.
 APPEND_DIMENSION = "time"
 
+# Rows of the append dimension per chunk manifest. Icechunk's default is one
+# manifest per array, which every commit rewrites in full, so commit time and
+# memory grow with the store until the consumer runs out of memory. Split, a
+# commit rewrites only the manifests covering the rows it touched. A manifest
+# holds about split_size x (chunk references per row) references; size it so
+# that stays in the low hundreds of thousands.
+MANIFEST_SPLIT_SIZE = 500
+
+
+def repository_config(
+    split_size: int = MANIFEST_SPLIT_SIZE,
+) -> icechunk.RepositoryConfig:
+    """The configuration every handle on the store is opened with.
+
+    Splits chunk manifests along `APPEND_DIMENSION` (see `MANIFEST_SPLIT_SIZE`)
+    and registers the virtual chunk container. A new repository saves this
+    configuration; opening an existing one with it applies it to that handle.
+
+    A store written before splitting was configured keeps its unsplit
+    manifests until they are rewritten, and the first commit to touch one
+    rewrites it whole, which is the memory spike splitting avoids. Convert such
+    a store once, from a machine with enough memory, before deploying:
+    `repo.rewrite_manifests("Split manifests", branch="main")` on a repo
+    opened with this configuration.
+    """
+    config = icechunk.RepositoryConfig.default()
+    config.manifest = icechunk.ManifestConfig(
+        splitting=icechunk.ManifestSplittingConfig.from_dict(
+            {
+                icechunk.ManifestSplitCondition.AnyArray(): {
+                    icechunk.ManifestSplitDimCondition.DimensionName(
+                        APPEND_DIMENSION
+                    ): split_size
+                }
+            }
+        )
+    )
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            CHUNK_DIRECTORY_URL_PREFIX, icechunk.local_filesystem_store(CHUNK_DIR)
+        )
+    )
+    return config
+
 
 class WritePlan(NamedTuple):
     """How one file gets written.
@@ -278,15 +322,10 @@ def synthetic_vds(date: str) -> xr.Dataset:
 
 class Processor:
     def initialize_repo(self) -> Repository:
-        chunk_store = icechunk.local_filesystem_store(CHUNK_DIR)
         storage = icechunk.in_memory_storage()
-        config = icechunk.RepositoryConfig.default()
-        config.set_virtual_chunk_container(
-            icechunk.VirtualChunkContainer(CHUNK_DIRECTORY_URL_PREFIX, chunk_store)
-        )
         repo = icechunk.Repository.open_or_create(
             storage=storage,
-            config=config,
+            config=repository_config(),
             authorize_virtual_chunk_access={
                 CHUNK_DIRECTORY_URL_PREFIX: icechunk.credentials.LocalFileSystemAccess
             },
@@ -378,7 +417,6 @@ class Processor:
         #   ICECHUNK_PREFIX  - S3 key prefix (optional)
         #   ICECHUNK_REGION  - S3 region (optional)
         #   ICECHUNK_LOCAL_PATH - filesystem repo path when no bucket (tests)
-        chunk_store = icechunk.local_filesystem_store(CHUNK_DIR)
         bucket = os.environ.get("ICECHUNK_BUCKET")
         if bucket:
             storage = icechunk.s3_storage(
@@ -391,13 +429,9 @@ class Processor:
             storage = icechunk.local_filesystem_storage(
                 os.environ["ICECHUNK_LOCAL_PATH"]
             )
-        config = icechunk.RepositoryConfig.default()
-        config.set_virtual_chunk_container(
-            icechunk.VirtualChunkContainer(CHUNK_DIRECTORY_URL_PREFIX, chunk_store)
-        )
         return icechunk.Repository.open_or_create(
             storage=storage,
-            config=config,
+            config=repository_config(),
             authorize_virtual_chunk_access={
                 CHUNK_DIRECTORY_URL_PREFIX: icechunk.credentials.LocalFileSystemAccess
             },
