@@ -50,13 +50,35 @@ def merge_and_commit(
     return cast(str, session.commit(message))
 
 
+class BackfillBranchExistsError(RuntimeError):
+    """The `backfill` branch exists, so another run is in progress or failed."""
+
+
+def clear_branch(repo: Repository, *, branch: str = "backfill", force: bool) -> None:
+    """Make way for `initialize_backfill_store` to create `branch`.
+
+    A successful promote deletes the branch, so an existing one belongs to a
+    run that is still going or one that failed. Starting over it would mix two
+    runs' writes, so this refuses unless `force` is set, in which case the old
+    branch is deleted and the new run starts again from `main`.
+    """
+    if branch not in repo.list_branches():
+        return
+    if not force:
+        raise BackfillBranchExistsError(
+            f"branch {branch!r} already exists at {repo.lookup_branch(branch)}: "
+            "a backfill is still running or an earlier one failed. Redrive the "
+            "failed execution to finish it, or start the new one with "
+            '{"force": true} to discard that branch and start again from main.'
+        )
+    repo.delete_branch(branch)
+
+
 class PromoteConflict(RuntimeError):
     """`target` has commits the backfill does not, so promoting would drop them."""
 
 
-def promote(
-    repo: Repository, *, source: str = "backfill", target: str = "main"
-) -> None:
+def promote(repo: Repository, *, source: str = "backfill", target: str = "main") -> str:
     """Fast-forward `target` to the current tip of `source`.
 
     Only a fast-forward: `target`'s tip must be in `source`'s history, which
@@ -68,6 +90,8 @@ def promote(
     The reset is conditional on `target` still being at the tip that was
     checked, so a commit landing between the check and the reset is refused
     too. Promoting again once `target` is at `source`'s tip changes nothing.
+
+    Returns the snapshot `target` now points at.
     """
     target_tip = repo.lookup_branch(target)
     source_tip = repo.lookup_branch(source)
@@ -88,3 +112,4 @@ def promote(
             f"{target} moved from {target_tip} while promoting; nothing was "
             "changed. Check what committed to it, then promote again."
         ) from error
+    return cast(str, source_tip)

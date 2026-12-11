@@ -131,7 +131,9 @@ class BackfillPipeline(Construct):
             self,
             "InitTask",
             lambda_function=self.functions["init"],
-            payload=sfn.TaskInput.from_object({}),
+            # No payload: Init receives the whole state input, so {"force":
+            # true} in the execution input reaches it, and an execution started
+            # without it does not fail on a missing path.
             payload_response_only=True,
             result_path="$.initResult",
         )

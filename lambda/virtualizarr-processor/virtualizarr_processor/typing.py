@@ -115,7 +115,9 @@ class VirtualizarrProcessor(Protocol):
         a fresh session share the committed branch-tip snapshot as their base.
 
         The `backfill` branch must not already exist. This method is intended to
-        be called exactly once per backfill run.
+        be called exactly once per backfill run; the Init handler removes a
+        leftover branch first only when the execution is started with force
+        (see `backfill.clear_branch`).
 
         Parameters
         ----------
