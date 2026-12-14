@@ -53,7 +53,7 @@ def make_sqs_event(keys: list[str], bucket: str = "test-bucket") -> dict:
 
 
 def make_processor(MockProcessor: MagicMock) -> MagicMock:
-    processor = MockProcessor.return_value
+    processor: MagicMock = MockProcessor.return_value
     processor.initialize_repo.return_value = MagicMock()
     session = MagicMock()
     session.has_uncommitted_changes = True
@@ -169,3 +169,61 @@ def test_an_sns_wrapped_message_is_unwrapped(MockProcessor: MagicMock) -> None:
     handler(event, MagicMock())
 
     assert processor.process_file.call_args.kwargs["file_key"] == "wrapped"
+
+
+# --- a file that fails mid-write must not reach the commit -------------------
+
+
+@patch("process_messages.handler.Processor")
+def test_a_file_that_raises_is_retried_on_a_fresh_session_without_it(
+    MockProcessor: MagicMock,
+) -> None:
+    """Raising means the session may already hold part of the file's write, so
+    that session is discarded: the batch is rewritten on a fresh one without
+    the failed file, and only the fresh session is committed."""
+    processor = make_processor(MockProcessor)
+    damaged, fresh = MagicMock(name="damaged"), MagicMock(name="fresh")
+    processor.initialize_session.side_effect = [damaged, fresh]
+    processor.process_file.side_effect = [True, Exception("mid-write"), True, True]
+
+    response = handler(
+        make_sqs_event(["2024-01-02", "bad-key", "2024-01-04"]), MagicMock()
+    )
+
+    assert response == {"batchItemFailures": [{"itemIdentifier": "msg-001"}]}
+    assert [
+        (c.kwargs["file_key"], c.kwargs["session"])
+        for c in processor.process_file.call_args_list
+    ] == [
+        ("2024-01-02", damaged),
+        ("bad-key", damaged),
+        ("2024-01-02", fresh),
+        ("2024-01-04", fresh),
+    ]
+    processor.commit_processed_files.assert_called_once_with(session=fresh)
+
+
+@patch("process_messages.handler.Processor")
+def test_a_file_that_failed_cleanly_is_not_retried_in_the_rebuild(
+    MockProcessor: MagicMock,
+) -> None:
+    """A False return failed before touching the session; re-running it in the
+    rebuild would only repeat the failure."""
+    processor = make_processor(MockProcessor)
+    processor.initialize_session.side_effect = [MagicMock(), MagicMock()]
+    processor.process_file.side_effect = [False, True, Exception("mid-write"), True]
+
+    response = handler(make_sqs_event(["clean-fail", "ok", "bad"]), MagicMock())
+
+    assert response == {
+        "batchItemFailures": [
+            {"itemIdentifier": "msg-000"},
+            {"itemIdentifier": "msg-002"},
+        ]
+    }
+    assert [c.kwargs["file_key"] for c in processor.process_file.call_args_list] == [
+        "clean-fail",
+        "ok",
+        "bad",
+        "ok",
+    ]
