@@ -74,11 +74,16 @@ class VirtualizarrSqsStack(Stack):
             retention_period=Duration.days(14),
         )
 
+        consumer_timeout = Duration.minutes(5)
         self.queue = sqs.Queue(
             self,
             f"{settings.STACK_NAME}-queue",
             queue_name=f"{settings.STACK_NAME}-queue",
-            visibility_timeout=Duration.seconds(1800),
+            # AWS guidance: 6x the consumer's timeout plus its batching window.
+            visibility_timeout=Duration.seconds(
+                6 * consumer_timeout.to_seconds()
+                + settings.SQS_MAX_BATCHING_WINDOW_SECONDS
+            ),
             dead_letter_queue=sqs.DeadLetterQueue(
                 max_receive_count=20,
                 queue=self.dlq,
@@ -190,7 +195,7 @@ class VirtualizarrSqsStack(Stack):
                 platform=ecr_assets.Platform.LINUX_AMD64,  # or LINUX_AMD64
             ),
             architecture=_lambda.Architecture.X86_64,
-            timeout=Duration.minutes(5),
+            timeout=consumer_timeout,
             memory_size=2048,
             environment=dict(self.processor_env),
         )
@@ -225,6 +230,9 @@ class VirtualizarrSqsStack(Stack):
             lambda_event_sources.SqsEventSource(
                 self.queue,
                 batch_size=settings.SQS_BATCH_SIZE,
+                max_batching_window=Duration.seconds(
+                    settings.SQS_MAX_BATCHING_WINDOW_SECONDS
+                ),
                 report_batch_item_failures=True,
                 max_concurrency=settings.MAX_CONCURRENCY,
                 enabled=settings.FORWARD_QUEUE_ENABLED,
