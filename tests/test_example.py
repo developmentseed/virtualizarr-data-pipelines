@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import icechunk
+import pytest
 from icechunk import Repository, Session
 from virtualizarr_processor.processor import Processor
 from virtualizarr_processor.typing import VirtualizarrProcessor
@@ -38,3 +40,21 @@ def test_garbage_collect() -> None:
     expiry_time = datetime.now(timezone.utc) - timedelta(days=2)
     gcs = processor.garbage_collect(expiry_time=expiry_time)
     assert isinstance(gcs, icechunk.GCSummary)
+
+
+def test_garbage_collect_bounds_manifest_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Icechunk's default lets 512 MiB of compressed manifests be in flight,
+    which decode to several times that: more than the GC job's 2000 MB."""
+    calls: list[dict[str, Any]] = []
+    original = icechunk.Repository.garbage_collect
+
+    def spy(self: Repository, *args: Any, **kwargs: Any) -> icechunk.GCSummary:
+        calls.append(kwargs)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(icechunk.Repository, "garbage_collect", spy)
+    Processor().garbage_collect(expiry_time=datetime.now(timezone.utc))
+
+    assert calls[0]["max_compressed_manifest_mem_bytes"] == 128 * 1024 * 1024

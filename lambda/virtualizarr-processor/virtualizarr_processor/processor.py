@@ -40,6 +40,12 @@ APPEND_DIMENSION = "time"
 # that stays in the low hundreds of thousands.
 MANIFEST_SPLIT_SIZE = 500
 
+# Icechunk's GC default lets 512 MiB of compressed manifests be in flight,
+# which decode to several times that: too close to the GC Batch job's
+# 2000 MB (cdk/stack.py). A smaller budget only slows the walk; it never
+# changes what is deleted.
+GC_MAX_COMPRESSED_MANIFEST_MEM_BYTES = 128 * 1024 * 1024
+
 
 def repository_config(
     split_size: int = MANIFEST_SPLIT_SIZE,
@@ -509,5 +515,7 @@ class Processor:
     def garbage_collect(self, expiry_time: datetime) -> icechunk.GCSummary:
         repo = self.initialize_repo()
         repo.expire_snapshots(older_than=expiry_time)
-        gcs = repo.garbage_collect(delete_object_older_than=expiry_time)
-        return gcs
+        return repo.garbage_collect(
+            delete_object_older_than=expiry_time,
+            max_compressed_manifest_mem_bytes=GC_MAX_COMPRESSED_MANIFEST_MEM_BYTES,
+        )
