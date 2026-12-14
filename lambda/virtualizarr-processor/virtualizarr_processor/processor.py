@@ -1,7 +1,7 @@
 import logging
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import islice
 from typing import Any, NamedTuple, cast
 
@@ -269,6 +269,47 @@ def sort_append_dimension(session: Session, dimension: str = APPEND_DIMENSION) -
     return int((order != rows).sum())
 
 
+def source_stamp(path: str) -> datetime:
+    """The `last_updated_at` stamp for references to the object at `path`.
+
+    Icechunk fails a read of a virtual chunk whose object was modified after
+    this time. Take it before parsing the object: a stamp taken later (the
+    default is the write time) misses an overwrite between the parse and the
+    write, and reads would return the new bytes at the old offsets. Using the
+    object's own modification time also keeps the stamp independent of the
+    worker's clock. The second added covers Icechunk storing the stamp at
+    seconds precision.
+
+    A real processor heads the object in its own store, e.g. S3.
+    """
+    modified: datetime = obstore.head(obstore.store.LocalStore(), path)["last_modified"]
+    return modified + timedelta(seconds=1)
+
+
+def _put_once(path: str, data: bytes) -> str:
+    """Write a synthetic source object unless it already exists.
+
+    A real source object is in its bucket before the pipeline sees it and is
+    not rewritten by reading it. Rewriting here would move its modification
+    time, which the references written from it are stamped with.
+    """
+    if not os.path.exists(path):
+        obstore.put(obstore.store.LocalStore(), path, data)
+    return path
+
+
+def forward_source(file_key: str) -> str:
+    """The synthetic source object for a forward file key."""
+    arr = np.repeat([[1, 2]], 3, axis=1).reshape(1, FORWARD_Y, FORWARD_X)
+    return _put_once(f"{CHUNK_DIR}/forward_{file_key}", arr.tobytes())
+
+
+def backfill_source(t: int) -> str:
+    """The synthetic source object for backfill time index t."""
+    buf = np.full((1, BACKFILL_Y, BACKFILL_X), t, dtype=BACKFILL_DTYPE).tobytes()
+    return _put_once(f"{CHUNK_DIR}/backfill_slice_{t}", buf)
+
+
 def synthetic_vds(date: str) -> xr.Dataset:
     """One file as a virtual dataset: a single (Y, X) chunk on a leading
     `time` dimension.
@@ -278,19 +319,12 @@ def synthetic_vds(date: str) -> xr.Dataset:
     has a row to be written into by `region="auto"`. This matches the shape
     `initialize_backfill_store` declares.
     """
-    filepath = f"{CHUNK_DIR}/data_chunk"
-    store = obstore.store.LocalStore()
+    filepath = forward_source(date)
     arr = np.repeat([[1, 2]], 3, axis=1).reshape(1, FORWARD_Y, FORWARD_X)
     shape = arr.shape
     dtype = arr.dtype
-    buf = arr.tobytes()
-    obstore.put(
-        store,
-        filepath,
-        buf,
-    )
     manifest = ChunkManifest(
-        {"0.0.0": {"path": filepath, "offset": 0, "length": len(buf)}}
+        {"0.0.0": {"path": filepath, "offset": 0, "length": arr.nbytes}}
     )
     zdtype = parse_data_type(dtype, zarr_format=3)
     metadata = ArrayV3Metadata(
@@ -331,7 +365,7 @@ class Processor:
         # Parsed datasets for the current batch, by file key. A batch rewritten
         # after a mid-write failure (see the consumer handler) writes the same
         # files again into a fresh session; this lets it skip re-parsing them.
-        self._parsed: dict[str, xr.Dataset] = {}
+        self._parsed: dict[str, tuple[xr.Dataset, datetime]] = {}
 
     def initialize_repo(self) -> Repository:
         storage = icechunk.in_memory_storage()
@@ -373,9 +407,11 @@ class Processor:
         file, and the caller has to discard it rather than commit it.
         """
         try:
-            vds = self._parsed.get(file_key)
-            if vds is None:
-                vds = self._parsed[file_key] = synthetic_vds(file_key)
+            parsed = self._parsed.get(file_key)
+            if parsed is None:
+                stamp = source_stamp(forward_source(file_key))  # before parsing
+                parsed = self._parsed[file_key] = (synthetic_vds(file_key), stamp)
+            vds, stamp = parsed
             plan = write_plan(vds, store_append_dimension(session.store))
             if plan.mode == "insert" and not reorderable(session.store):
                 raise ValueError(
@@ -391,7 +427,10 @@ class Processor:
         # Outside the try: once the write starts, a failure may leave part of
         # it in the session, so it must propagate rather than read as False.
         plan.dataset.vz.to_icechunk(
-            session.store, validate_containers=False, **plan.kwargs
+            session.store,
+            validate_containers=False,
+            last_updated_at=stamp,
+            **plan.kwargs,
         )
         return True
 
@@ -462,14 +501,13 @@ class Processor:
     def _backfill_slice_vds(self, t: int) -> xr.Dataset:
         """A one-time-step virtual dataset for backfill index t, carrying the
         matching `time` coordinate so to_icechunk(region="auto") can place it."""
-        buf = np.full((1, BACKFILL_Y, BACKFILL_X), t, dtype=BACKFILL_DTYPE).tobytes()
-        # Synthetic reference only: each slice writes its own local source chunk.
+        # Synthetic reference only: each slice has its own local source chunk.
         # These accumulate under CHUNK_DIR; a real Processor references existing
         # source files (e.g. in S3) and does not create per-slice temp files.
-        filepath = f"{CHUNK_DIR}/backfill_slice_{t}"
-        obstore.put(obstore.store.LocalStore(), filepath, buf)
+        filepath = backfill_source(t)
+        nbytes = BACKFILL_Y * BACKFILL_X * BACKFILL_DTYPE.itemsize
         manifest = ChunkManifest(
-            {"0.0.0": {"path": filepath, "offset": 0, "length": len(buf)}}
+            {"0.0.0": {"path": filepath, "offset": 0, "length": nbytes}}
         )
         zdtype = parse_data_type(BACKFILL_DTYPE, zarr_format=3)
         metadata = ArrayV3Metadata(
@@ -497,8 +535,12 @@ class Processor:
             # Synthetic keys are the integer time index as a string ("0".."5").
             # A real processor parses the source file for its own coordinate.
             t = int(file_key)
+            stamp = source_stamp(backfill_source(t))  # before parsing
             self._backfill_slice_vds(t).vz.to_icechunk(
-                fork.store, region="auto", validate_containers=False
+                fork.store,
+                region="auto",
+                validate_containers=False,
+                last_updated_at=stamp,
             )
             return True
         except Exception:

@@ -66,6 +66,12 @@ class VirtualizarrProcessor(Protocol):
         and sorts at commit (`sort_append_dimension`), and refuses such
         a file up front when the store cannot be reordered (`reorderable`).
 
+        Pass `last_updated_at` to `to_icechunk`: the source object's
+        modification time, read before parsing it (see `source_stamp`). Reads
+        of a reference then fail once its object is overwritten, including an
+        overwrite between the parse and the write, which the default stamp
+        (the write time) misses.
+
         Choosing between the modes is left to the implementation rather than
         expressed as separate Protocol methods, because how a dataset is
         reshaped for a region write depends on the dataset. The reference
@@ -160,7 +166,9 @@ class VirtualizarrProcessor(Protocol):
         """
         Write a per-file virtual dataset into the fork's store via
         `vz.to_icechunk(store, region="auto")`, which aligns the dataset to its
-        target position by coordinate. Must NOT commit.
+        target position by coordinate, with `last_updated_at` set from the
+        source object's modification time as in `process_file`. Must NOT
+        commit.
 
         Parameters
         ----------
