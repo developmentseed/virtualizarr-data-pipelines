@@ -40,3 +40,12 @@ def test_gc_job_gets_configured_expiry() -> None:
     _template(GC_EXPIRY_DAYS=7).has_resource_properties(
         "AWS::Batch::JobDefinition", _gc_job_env("7")
     )
+
+
+def test_gc_compute_environment_uses_default_x86_instances() -> None:
+    """Batch's deprecated "optimal" type means C4/M4/R4; the default x86
+    classes track current families. x86 because the GC image is amd64."""
+    _template().has_resource_properties(
+        "AWS::Batch::ComputeEnvironment",
+        {"ComputeResources": Match.object_like({"InstanceTypes": ["default_x86_64"]})},
+    )
