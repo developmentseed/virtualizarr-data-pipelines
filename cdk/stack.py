@@ -241,8 +241,9 @@ class VirtualizarrSqsStack(Stack):
 
         # When backfill is enabled, initialize_backfill_store (the Step Functions
         # Init step) is the sole store bootstrap. Skipping the deploy-time seed
-        # avoids a create_array("foo", ...) collision on `main`.
-        if not settings.BACKFILL_ENABLED:
+        # avoids a create_array("foo", ...) collision on `main`. When
+        # STORE_EXISTS is set the store is already there, so it is skipped too.
+        if not settings.BACKFILL_ENABLED and not settings.STORE_EXISTS:
             self.initialize_icechunk_lambda = _lambda.DockerImageFunction(
                 self,
                 f"{settings.STACK_NAME}-initialize-icechunk-lambda",

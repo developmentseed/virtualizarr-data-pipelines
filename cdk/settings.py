@@ -91,8 +91,17 @@ class StackSettings(BaseSettings):
     #   backfill disabled -> default enabled  (normal forward-only deployment)
     FORWARD_QUEUE_ENABLED: bool | None = None
 
+    # Set to true when the store already exists, for example after a backfill
+    # has promoted and BACKFILL_ENABLED is turned off. The stack then does not
+    # deploy the initialize Lambda, so nothing initializes a populated store.
+    STORE_EXISTS: bool = False
+
     @model_validator(mode="after")
     def _resolve_forward_queue_enabled(self) -> "StackSettings":
         if self.FORWARD_QUEUE_ENABLED is None:
             self.FORWARD_QUEUE_ENABLED = not self.BACKFILL_ENABLED
+        if self.STORE_EXISTS and self.BACKFILL_ENABLED:
+            raise ValueError("STORE_EXISTS conflicts with BACKFILL_ENABLED")
+        if self.STORE_EXISTS and not self.FORWARD_QUEUE_ENABLED:
+            raise ValueError("STORE_EXISTS requires FORWARD_QUEUE_ENABLED")
         return self
