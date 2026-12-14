@@ -1,7 +1,7 @@
 import os
 from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 print("STAGE from env:", os.getenv("STAGE"))
@@ -42,6 +42,10 @@ class StackSettings(BaseSettings):
     ALARM_EMAIL: str | None = None
     MAX_CONCURRENCY: int = 50
     SQS_BATCH_SIZE: int = 10
+    # How long the consumer waits to fill a batch. Every invocation commits
+    # once, so without a window a burst of arrivals becomes a commit per one
+    # or two messages. Costs up to this much ingest latency. Lambda allows 0-300.
+    SQS_MAX_BATCHING_WINDOW_SECONDS: int = Field(default=300, ge=0, le=300)
 
     # ARN of the Secrets Manager secret holding Earthdata {username, password}.
     # Optional: required only for reading protected GES DISC granules. When unset,

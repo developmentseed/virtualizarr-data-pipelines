@@ -140,7 +140,8 @@ rate of processing.
 
 Each message is a file to parse and write to the `main` branch, and the queue consumer
 Lambda commits once per batch of files (the number of file messages sent to a single
-Lambda invocation is controlled by `SQS_BATCH_SIZE`.
+Lambda invocation is controlled by `SQS_BATCH_SIZE`, and how long it waits to fill a
+batch by `SQS_MAX_BATCHING_WINDOW_SECONDS`).
 
 For S3 buckets where new data is continually added you can enable an [SNS topic for new data](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ways-to-add-notification-config-to-bucket.html) which the Virtualizarr Data Pipelines queue can subscribe to, so files are processed as they land.  This can be configured using `SNS_TOPIC` which will automatically wire up notifications to the queue.
 
@@ -194,6 +195,10 @@ The `processor` protocol methods below drive **forward processing**:
   notifications for newly published files.
 - **SQS_BATCH_SIZE** - the number of files that each forward processing Lambda
   execution will process at once.
+- **SQS_MAX_BATCHING_WINDOW_SECONDS** (default `300`, max `300`) - how long the
+  forward processing Lambda waits to fill a batch before it runs. Each batch is
+  one commit, so a longer window means fewer commits, at the cost of up to this
+  much ingest latency.
 
 ### Complete Workflow Sequencing :1234:
 Most projects will require both backfill and forward processing to create a
