@@ -211,7 +211,9 @@ and reduce merge conflicts the optimal approach is to
    pushed to the SQS queue.  While the backfill is processing, forward processing
    is disabled and any new files will be buffered into the queue.
 3. Trigger backfill processing for your inventory and monitor it's status.  When
-   it is complete, set `FORWARD_QUEUE_ENABLED` to `True` and re-deploy.
+   it is complete, set `FORWARD_QUEUE_ENABLED` to `True` and re-deploy. If you
+   also turn `BACKFILL_ENABLED` off, set `STORE_EXISTS` to `True` so the
+   deploy does not run the initialize Lambda against the promoted store.
 4. The forward processing pipeline will now begin to pull messages from the queue
    and append them to the store.
 5. Between the creation of the inventory and the SQS queue receiving SNS messages it
