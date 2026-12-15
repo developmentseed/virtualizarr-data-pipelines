@@ -52,7 +52,7 @@ from aws_cdk import (
 from aws_cdk import custom_resources as cr
 from constructs import Construct
 from settings import StackSettings  # type: ignore[import-not-found]
-from stack_constructs import BackfillPipeline, BatchInfra, BatchJob
+from stack_constructs import BackfillPipeline, BatchInfra, BatchJob, function_log_group
 
 
 class VirtualizarrSqsStack(Stack):
@@ -189,6 +189,7 @@ class VirtualizarrSqsStack(Stack):
         self.process_messages_lambda = _lambda.DockerImageFunction(
             self,
             f"{settings.STACK_NAME}-process_messages_lambda",
+            log_group=function_log_group(self, "process-messages-logs"),
             code=_lambda.DockerImageCode.from_image_asset(
                 directory="lambda",
                 file="process_messages/Dockerfile",
@@ -247,6 +248,7 @@ class VirtualizarrSqsStack(Stack):
             self.initialize_icechunk_lambda = _lambda.DockerImageFunction(
                 self,
                 f"{settings.STACK_NAME}-initialize-icechunk-lambda",
+                log_group=function_log_group(self, "initialize-icechunk-logs"),
                 code=_lambda.DockerImageCode.from_image_asset(
                     directory="lambda",
                     file="initialize/Dockerfile",
@@ -269,6 +271,7 @@ class VirtualizarrSqsStack(Stack):
                 self,
                 "S3BucketCustomResourceProvider",
                 on_event_handler=self.initialize_icechunk_lambda,
+                log_group=function_log_group(self, "initialize-provider-logs"),
             )
 
             self.bucket_custom_resource = CustomResource(
